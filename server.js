@@ -49,17 +49,46 @@ function parsePortugueseRelativeDate(text) {
   return null;
 }
 
-async function fetchViaJina(url) {
-  const jinaUrl = `https://r.jina.ai/${encodeURIComponent(url)}`;
-  console.log(`[FETCH] ${jinaUrl}`);
-  const resp = await axios.get(jinaUrl, {
-    timeout: 120000,
-    headers: {
-      'Accept': 'text/plain, text/markdown, */*',
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+async function fetchViaFirecrawl(url) {
+  const apiKey = process.env.FIRECRAWL_API_KEY;
+  if (!apiKey) throw new Error('FIRECRAWL_API_KEY não configurada');
+
+  const endpoint = 'https://api.firecrawl.dev/v2/scrape';
+  console.log(`[FETCH] ${endpoint} -> ${url}`);
+  const resp = await axios.post(
+    endpoint,
+    { url, formats: ['markdown'] },
+    {
+      timeout: 120000,
+      headers: {
+        'Authorization': `Bearer ${apiKey}`,
+        'Content-Type': 'application/json'
+      }
     }
-  });
-  return resp.data;
+  );
+
+  const data = resp.data;
+  if (!data || data.success === false) {
+    const msg = data && (data.error || data.message) ? (data.error || data.message) : 'resposta inválida do Firecrawl';
+    throw new Error(`Firecrawl: ${msg}`);
+  }
+
+  const markdown = data.data && data.data.markdown;
+  if (typeof markdown !== 'string') {
+    throw new Error('Firecrawl: campo markdown ausente na resposta');
+  }
+  return markdown;
+}
+
+function parseListingHeading(line) {
+  const trimmed = line.trim();
+  // Formato Jina: ## [titulo](url "titulo")
+  let m = trimmed.match(/^##\s+\[([^\]]+)\]\(([^)]+?)(?:\s+"[^"]*")?\)\s*$/);
+  if (m) return { title: m[1].trim(), url: m[2].trim() };
+  // Formato Firecrawl: [**titulo**](url "titulo")
+  m = trimmed.match(/^\[\*\*(.+?)\*\*\]\((\S+?)(?:\s+"[^"]*")?\)\s*$/);
+  if (m) return { title: m[1].replace(/\\\|/g, '|').trim(), url: m[2].trim() };
+  return null;
 }
 
 function parseListingsFromMarkdown(md) {
@@ -67,26 +96,40 @@ function parseListingsFromMarkdown(md) {
   const lines = md.split('\n');
 
   for (let i = 0; i < lines.length; i++) {
-    const headingMatch = lines[i].match(/^##\s+\[([^\]]+)\]\(([^)]+?)(?:\s+"[^"]*")?\)\s*$/);
-    if (!headingMatch) continue;
+    const heading = parseListingHeading(lines[i]);
+    if (!heading) continue;
 
-    const title = headingMatch[1].trim();
-    let url = headingMatch[2].trim();
+    const { title, url } = heading;
 
     if (!/\d{6,}/.test(url)) continue;
 
     i++;
 
     const blockLines = [];
-    while (i < lines.length && !lines[i].startsWith('## ')) {
-      blockLines.push(lines[i]);
+    let sectionEnd = false;
+    while (i < lines.length) {
+      const line = lines[i];
+      if (parseListingHeading(line)) break;
+      if (/^##\s/.test(line)) {
+        sectionEnd = true;
+        break;
+      }
+      // Separadores/marcadores entre cards (não fazem parte do anúncio)
+      if (/^\s*(publicidade|\*\s*\*\s*\*)\s*$/i.test(line)) {
+        i++;
+        continue;
+      }
+      blockLines.push(line);
       i++;
     }
     i--;
 
     const block = blockLines.join('\n').trim();
 
-    if (/publicidade/i.test(block)) continue;
+    if (/publicidade/i.test(block)) {
+      if (sectionEnd) break;
+      continue;
+    }
 
     const blines = block.split('\n').map(l => l.trim()).filter(Boolean);
 
@@ -117,14 +160,16 @@ function parseListingsFromMarkdown(md) {
     if (imgMatch) image = imgMatch[1];
 
     results.push({ title, price, link: url, location, date_text: dateText, image });
+
+    if (sectionEnd) break;
   }
 
   return results;
 }
 
 async function runScraper(url, maxItems, dateFrom) {
-  console.log(`[1] Fetching via r.jina.ai: ${url}`);
-  const markdown = await fetchViaJina(url);
+  console.log(`[1] Fetching via Firecrawl: ${url}`);
+  const markdown = await fetchViaFirecrawl(url);
   const kb = (markdown.length / 1024).toFixed(1);
   console.log(`[2] Markdown recebido: ${kb}KB`);
 
@@ -203,10 +248,10 @@ app.get('/scrape', async (req, res) => {
   }
 });
 
-app.get('/', (req, res) => res.json({ status: 'API Online (r.jina.ai)' }));
+app.get('/', (req, res) => res.json({ status: 'API Online (Firecrawl)' }));
 app.get('/health', (req, res) => res.json({ status: 'ok' }));
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
-  console.log(`API rodando na porta ${PORT} (via r.jina.ai)`);
+  console.log(`API rodando na porta ${PORT} (via Firecrawl)`);
 });
