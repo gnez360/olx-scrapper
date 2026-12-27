@@ -1,5 +1,6 @@
 const express = require('express');
 const axios = require('axios');
+const http = require('http');
 const dayjs = require('dayjs');
 const customParse = require('dayjs/plugin/customParseFormat');
 const isSameOrAfter = require('dayjs/plugin/isSameOrAfter');
@@ -226,6 +227,413 @@ async function runScraper(url, maxItems, dateFrom) {
   return final.slice(0, maxItems);
 }
 
+// ============================================================================
+// NetImóveis — mesma lógica/contrato da Azure Function (GetUpdates)
+// ============================================================================
+
+const NETIMOVEIS_ENDPOINT = 'https://www.netimoveis.com/Listagem/Buscar';
+const NETIMOVEIS_SITE_BASE = 'https://www.netimoveis.com';
+const NETIMOVEIS_IMAGE_CDN = 'https://img.netimoveis.com/fotos-imoveis/';
+const NETIMOVEIS_TRANSACOES_VALIDAS = ['venda', 'locacao', 'lancamento'];
+
+const NETIMOVEIS_TIPOS_POR_SLUG = {
+  'apartamento': 'apartamento',
+  'casa': 'casa',
+  'area-privativa': 'area-privativa',
+  'cobertura': 'cobertura',
+  'casa-em-condominio': 'casa-em-condominio',
+  'casa-de-vila': 'casa-de-vila',
+  'sobrado': 'sobrado',
+  'studio': 'studio',
+  'kitchenette': 'kitchenette',
+  'loft': 'loft',
+  'village': 'village',
+  'flat': 'flat',
+  'ilha': 'ilha',
+  'loja': 'loja',
+  'sala': 'sala',
+  'casa-comercial': 'casa-comercial',
+  'andar-pilotis': 'andar-pilotis',
+  'fazenda': 'fazenda',
+  'galpao': 'galpao',
+  'garagem': 'garagem',
+  'hotel': 'hotel',
+  'area-incorporacao': 'area-incorporacao',
+  'predio': 'predio',
+  'lote-area-terreno': 'lote-area-terreno',
+  'duplex': 'apartamento',
+  'triplex': 'apartamento',
+  'casa-geminada': 'casa',
+  'casa-de-condominio': 'casa-em-condominio',
+  'kitnet': 'kitchenette',
+  'kitinete': 'kitchenette',
+  'apart-hotel': 'flat',
+  'ponto-comercial': 'loja',
+  'salao': 'loja',
+  'conjunto-de-lojas': 'loja',
+  'sobre-loja': 'loja',
+  'shopping': 'loja',
+  'conjunto-de-salas': 'sala',
+  'consultorio': 'sala',
+  'clinica': 'sala',
+  'coworking': 'sala',
+  'sitio': 'fazenda',
+  'chacara': 'fazenda',
+  'haras': 'fazenda',
+  'barracao': 'galpao',
+  'estacionamento': 'garagem',
+  'motel': 'hotel',
+  'pousada': 'hotel',
+  'hotel-fazenda': 'hotel',
+  'empreendimento': 'area-incorporacao',
+  'clube': 'predio',
+  'lote': 'lote-area-terreno',
+  'terreno': 'lote-area-terreno',
+  'lote-terreno': 'lote-area-terreno',
+  'lote-em-condominio': 'lote-area-terreno',
+};
+
+class JsonParseError extends Error {}
+
+function separarListaNetimoveis(valor) {
+  if (!valor || !String(valor).trim()) return [];
+  return String(valor)
+    .split(',')
+    .map(v => v.trim())
+    .filter(v => v.length > 0);
+}
+
+function extrairTransacaoNetimoveis(path, transacaoQuery) {
+  if (transacaoQuery && String(transacaoQuery).trim()) return String(transacaoQuery).trim();
+
+  const primeiroSegmento = (path || '').replace(/^\/+|\/+$/g, '').split('/').filter(Boolean)[0] || '';
+  for (const valida of NETIMOVEIS_TRANSACOES_VALIDAS) {
+    if (primeiroSegmento.toLowerCase() === valida) return valida;
+  }
+  return 'venda';
+}
+
+function extrairTransacaoDaUrlNetimoveis(url) {
+  const uri = new URL(url);
+  return extrairTransacaoNetimoveis(uri.pathname, uri.searchParams.get('transacao') || '');
+}
+
+function extrairTiposNetimoveis(path, tiposQuery) {
+  const daQuery = separarListaNetimoveis(tiposQuery);
+  if (daQuery.length > 0) return daQuery;
+
+  const segmentos = (path || '').split('/').filter(Boolean);
+  const ultimo = segmentos.length > 0 ? segmentos[segmentos.length - 1] : '';
+  const canonico = NETIMOVEIS_TIPOS_POR_SLUG[ultimo.toLowerCase()];
+  return canonico ? [canonico] : [];
+}
+
+function extrairLocalidadesNetimoveis(localizacao) {
+  const resultado = [];
+  if (!localizacao || !String(localizacao).trim()) return resultado;
+
+  const valor = String(localizacao).trim();
+  if (valor.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(valor);
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (item && typeof item === 'object' && typeof item.idLocalizacao === 'string' && item.idLocalizacao.trim()) {
+            resultado.push(item.idLocalizacao);
+          }
+        }
+      }
+      return resultado;
+    } catch (e) {
+      return resultado;
+    }
+  }
+
+  return separarListaNetimoveis(valor);
+}
+
+function parseValorNetimoveis(bruto) {
+  if (bruto === null || bruto === undefined || !String(bruto).trim()) return 0;
+  const limpo = String(bruto).replace(/[^\d.,]/g, '');
+  if (!limpo.length) return 0;
+
+  const ultimoPonto = limpo.lastIndexOf('.');
+  const ultimaVirgula = limpo.lastIndexOf(',');
+  let normalizado;
+
+  if (ultimaVirgula > ultimoPonto) {
+    normalizado = limpo.replace(/\./g, '').replace(',', '.');
+  } else if (ultimoPonto > -1 && limpo.length - ultimoPonto - 1 !== 3) {
+    normalizado = limpo.replace(/,/g, '');
+  } else {
+    normalizado = limpo.replace(/\./g, '').replace(',', '.');
+  }
+
+  const valor = Number.parseFloat(normalizado);
+  return Number.isFinite(valor) ? valor : 0;
+}
+
+function formatarDecimalNetimoveis(valor) {
+  if (!Number.isFinite(valor)) return '0';
+  const arredondado = Math.round((valor + Number.EPSILON) * 100) / 100;
+  return String(arredondado);
+}
+
+function buildNetimoveisRequestBody(url) {
+  const uri = new URL(url);
+  const query = uri.searchParams;
+
+  const get = (...names) => {
+    for (const name of names) {
+      const value = query.get(name);
+      if (value && value.trim()) return value.trim();
+    }
+    return null;
+  };
+
+  const getInt = (...names) => {
+    const raw = get(...names);
+    if (raw === null) return null;
+    const digits = raw.replace(/\D/g, '');
+    const n = Number.parseInt(digits, 10);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  };
+
+  const getDouble = (...names) => {
+    const raw = get(...names);
+    return raw === null ? null : parseValorNetimoveis(raw);
+  };
+
+  const filtros = {};
+  filtros.transacao = extrairTransacaoNetimoveis(uri.pathname, get('transacao'));
+  filtros.pagina = getInt('pag', 'pagina') ?? 1;
+  filtros.registrosPorPagina = 21;
+  filtros.order = get('ordem', 'order') ?? 'mais-recente';
+  filtros.formato = 'lista';
+  filtros.modoBusca = 'api';
+  filtros.timestampBusca = new Date().toISOString();
+  filtros.urlLocalidade = extrairLocalidadesNetimoveis(get('localizacao'));
+  filtros.tipos = extrairTiposNetimoveis(uri.pathname, get('tipo', 'tipos'));
+  filtros.caracteristicas = separarListaNetimoveis(get('maisOpcoes'));
+
+  const adicionar = (chave, valor) => {
+    if (valor !== null && valor !== undefined) filtros[chave] = valor;
+  };
+
+  adicionar('quartos', getInt('quartos'));
+  adicionar('banhos', getInt('banhos'));
+  adicionar('vagasGaragem', getInt('vagas'));
+  adicionar('valorImovelMin', getDouble('precoMin', 'valorMin', 'valorMinimo'));
+  adicionar('valorImovelMax', getDouble('precoMax', 'valorMax', 'valorMaximo'));
+  adicionar('areaMinima', getDouble('areaMin', 'areaMinima'));
+  adicionar('areaMaxima', getDouble('areaMax', 'areaMaxima'));
+
+  filtros.coordenadas = [];
+  filtros.imovel = [];
+
+  return filtros;
+}
+
+async function fetchNetimoveisViaFirecrawl(requestBody, urlOriginal) {
+  const apiKey = process.env.FIRECRAWL_API_KEY_NETIMOVEIS;
+  if (!apiKey) throw new Error('FIRECRAWL_API_KEY_NETIMOVEIS não configurada');
+
+  const payloadJson = JSON.stringify(requestBody);
+  const actionScript = `(() => {
+  var xhr = new XMLHttpRequest();
+  xhr.open('POST', ${JSON.stringify(NETIMOVEIS_ENDPOINT)}, false);
+  xhr.setRequestHeader('Content-Type', 'application/json');
+  xhr.setRequestHeader('X-Listagem-Fetch-Source', 'api');
+  xhr.send(${JSON.stringify(payloadJson)});
+  return JSON.stringify({ status: xhr.status, body: xhr.responseText });
+})()`;
+
+  const endpoint = 'https://api.firecrawl.dev/v2/scrape';
+  console.log(`[FETCH] ${endpoint} -> ${NETIMOVEIS_ENDPOINT} (${urlOriginal})`);
+  const resp = await axios.post(
+    endpoint,
+    {
+      url: `${NETIMOVEIS_SITE_BASE}/`,
+      formats: ['markdown'],
+      timeout: 120000,
+      actions: [
+        { type: 'wait', milliseconds: 1500 },
+        { type: 'executeJavascript', script: actionScript }
+      ]
+    },
+    {
+      timeout: 180000,
+      headers: {
+        'Authorization': `Bearer ${apiKey}`,
+        'Content-Type': 'application/json'
+      }
+    }
+  );
+
+  const data = resp.data;
+  if (!data || data.success === false) {
+    const msg = data && (data.error || data.message) ? (data.error || data.message) : 'resposta inválida do Firecrawl';
+    throw new Error(`Firecrawl: ${msg}`);
+  }
+
+  const returns = data.data && data.data.actions && Array.isArray(data.data.actions.javascriptReturns)
+    ? data.data.actions.javascriptReturns
+    : null;
+  const first = returns && returns[0] ? returns[0].value : null;
+  if (first === null || first === undefined) {
+    throw new Error('Firecrawl: retorno do executeJavascript ausente');
+  }
+
+  let parsed;
+  if (typeof first === 'string') {
+    try {
+      parsed = JSON.parse(first);
+    } catch (e) {
+      throw new JsonParseError(e.message);
+    }
+  } else {
+    parsed = first;
+  }
+
+  const status = Number(parsed && parsed.status);
+  if (status !== 422 && !(status >= 200 && status < 300)) {
+    const reason = http.STATUS_CODES[status] || '';
+    throw new Error(`Erro ao buscar imóveis: ${status}${reason ? ` ${reason}` : ''}`);
+  }
+
+  const corpo = parsed && parsed.body;
+  let json;
+  try {
+    json = typeof corpo === 'string' ? JSON.parse(corpo) : corpo;
+  } catch (e) {
+    throw new JsonParseError(e.message);
+  }
+
+  if (json && json.erro === true) {
+    const msg = json.mensagem;
+    const mensagem = msg === null || msg === undefined ? null : String(msg);
+    const detalhe = !mensagem || !mensagem.trim() ? 'API NetImóveis retornou erro' : mensagem;
+    throw new Error(`Erro ao buscar imóveis: ${detalhe}`);
+  }
+
+  return json;
+}
+
+function lerTextoNetimoveis(elemento, propriedade) {
+  if (!elemento || typeof elemento !== 'object' || Array.isArray(elemento)) return '';
+  if (!Object.prototype.hasOwnProperty.call(elemento, propriedade)) return '';
+  const valor = elemento[propriedade];
+  if (typeof valor === 'string') return valor;
+  if (typeof valor === 'number') return String(valor);
+  return '';
+}
+
+function primeiraFotoNetimoveis(imovel) {
+  if (!imovel || !Array.isArray(imovel.fotos)) return null;
+  for (const foto of imovel.fotos) {
+    const caminho = lerTextoNetimoveis(foto, 'foto');
+    if (caminho && caminho.trim()) return caminho;
+  }
+  return null;
+}
+
+function juntarNetimoveis(...partes) {
+  return partes.filter(p => p && String(p).trim()).join(', ');
+}
+
+async function getLatestNetimoveisProducts(url) {
+  const corpo = buildNetimoveisRequestBody(url);
+  const json = await fetchNetimoveisViaFirecrawl(corpo, url);
+
+  const imoveis = json && json.imovelCampos;
+  if (!Array.isArray(imoveis)) return [];
+
+  const transacao = extrairTransacaoDaUrlNetimoveis(url);
+  const idsAdicionados = new Set();
+  const lista = [];
+
+  for (const imovel of imoveis) {
+    const id = lerTextoNetimoveis(imovel, 'imovel_id');
+    if (!id || !id.trim() || idsAdicionados.has(id)) continue;
+    idsAdicionados.add(id);
+
+    const bairro = lerTextoNetimoveis(imovel, 'bairro');
+    const cidade = lerTextoNetimoveis(imovel, 'cidade');
+    const logradouro = lerTextoNetimoveis(imovel, 'logradouro');
+    const link = lerTextoNetimoveis(imovel, 'link');
+    const foto = primeiraFotoNetimoveis(imovel);
+    const titulo = lerTextoNetimoveis(imovel, 'titulo');
+    const tituloLink = lerTextoNetimoveis(imovel, 'tituloLink');
+
+    lista.push({
+      id,
+      contractType: transacao,
+      title: !titulo || !titulo.trim() ? tituloLink : titulo,
+      price: formatarDecimalNetimoveis(parseValorNetimoveis(lerTextoNetimoveis(imovel, 'valorImovel'))),
+      condominium: formatarDecimalNetimoveis(parseValorNetimoveis(lerTextoNetimoveis(imovel, 'valorCondominio'))),
+      location: juntarNetimoveis(bairro, cidade),
+      address: juntarNetimoveis(logradouro, bairro, cidade),
+      link: !link || !link.trim() ? null : (/^http/i.test(link) ? link : NETIMOVEIS_SITE_BASE + link),
+      image: !foto || !foto.trim() ? null : NETIMOVEIS_IMAGE_CDN + foto,
+      date: new Date().toISOString()
+    });
+  }
+
+  return lista;
+}
+
+app.post(['/get-updates', '/api/get-updates'], async (req, res) => {
+  req.setTimeout(240000);
+  console.log('\n--- POST /api/get-updates ---');
+
+  try {
+    const requestBody = req.body;
+
+    if (!requestBody || typeof requestBody !== 'object' || Array.isArray(requestBody)) {
+      return res.status(400).json({
+        error: 'JSON inválido (corpo da requisição ou resposta da NetImóveis).',
+        details: 'O corpo da requisição deve ser um objeto JSON.'
+      });
+    }
+
+    if (requestBody.url !== undefined && requestBody.url !== null && typeof requestBody.url !== 'string') {
+      return res.status(400).json({
+        error: 'JSON inválido (corpo da requisição ou resposta da NetImóveis).',
+        details: 'A propriedade "url" deve ser uma string.'
+      });
+    }
+
+    if (typeof requestBody.url !== 'string' || !requestBody.url.trim()) {
+      console.log('[WARN] Corpo da requisição inválido ou URL não fornecida.');
+      return res.status(400).type('text/plain').send("Erro: O corpo da requisição deve ser um JSON contendo uma propriedade 'url'.");
+    }
+
+    const urlToSearch = requestBody.url;
+    const produtos = await getLatestNetimoveisProducts(urlToSearch);
+    console.log(`[NETIMOVEIS] Encontrados ${produtos.length} imóveis`);
+
+    return res.status(200).json({
+      message: `Encontrados ${produtos.length} imóveis na busca (página 1, ordenados por mais recente).`,
+      count: produtos.length,
+      updatedAt: new Date().toISOString(),
+      data: produtos
+    });
+  } catch (err) {
+    if (err instanceof JsonParseError) {
+      console.error('[ERRO JSON]', err.message);
+      return res.status(400).json({
+        error: 'JSON inválido (corpo da requisição ou resposta da NetImóveis).',
+        details: err.message
+      });
+    }
+    console.error('[ERRO API get-updates]', err);
+    return res.status(500).json({
+      error: 'Ocorreu um erro interno ao processar a solicitação.',
+      details: err && err.message ? err.message : String(err)
+    });
+  }
+});
+
 app.get('/scrape', async (req, res) => {
   req.setTimeout(180000);
   console.log(`\n--- /scrape ---`);
@@ -246,6 +654,16 @@ app.get('/scrape', async (req, res) => {
     console.error('[ERRO API]', err);
     if (!res.headersSent) res.status(500).json({ error: err.message });
   }
+});
+
+app.use((err, req, res, next) => {
+  if (err && (err.type === 'entity.parse.failed' || err instanceof SyntaxError)) {
+    return res.status(400).json({
+      error: 'JSON inválido (corpo da requisição ou resposta da NetImóveis).',
+      details: err.message
+    });
+  }
+  return next(err);
 });
 
 app.get('/', (req, res) => res.json({ status: 'API Online (Firecrawl)' }));
